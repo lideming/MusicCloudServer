@@ -29,6 +29,7 @@ var services = builder.Services;
 services.AddControllers();
 services.AddSingleton<AppService>();
 services.AddSingleton(myConfig);
+services.AddSingleton<ListenTogetherService>();
 services.AddSingleton<MessageService>();
 services.AddSingleton<ConvertService>();
 services.AddDbContext<DbCtx>(options =>

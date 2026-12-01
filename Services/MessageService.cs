@@ -16,13 +16,15 @@ namespace MCloudServer
     {
         private readonly IServiceScopeFactory scopes;
         private readonly ILogger<MessageService> logger;
+        private readonly ListenTogetherService listenTogether;
         private readonly List<Client> clients = new();
         private static long UtcNowMs => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-        public MessageService(IServiceScopeFactory scopes, ILogger<MessageService> logger)
+        public MessageService(IServiceScopeFactory scopes, ILogger<MessageService> logger, ListenTogetherService listenTogether)
         {
             this.scopes = scopes;
             this.logger = logger;
+            this.listenTogether = listenTogether;
         }
 
         public Task HandleWebSocket(WebSocket ws) => new Client(this, ws).Handle();
@@ -42,7 +44,7 @@ namespace MCloudServer
             }
         }
 
-        private static byte[] EventMessage<T>(string evt, T data)
+        internal static byte[] EventMessage<T>(string evt, T data)
             => JsonSerializer.SerializeToUtf8Bytes(new { cmd = "event", @event = evt, data });
 
         // Read under the clients lock. Playing states are replaced in full on each update.
@@ -134,7 +136,7 @@ namespace MCloudServer
                 catch (Exception ex) { service.logger.LogError(ex, "Error in receiving loop."); }
                 finally
                 {
-                    if (User != null) SetUser(null, null);
+                    if (User != null) SetUser(null, null, isDisconnect: true);
                 }
             }
 
@@ -177,12 +179,17 @@ namespace MCloudServer
                     {
                         var name = Text(json, "name")?.Trim();
                         if (string.IsNullOrEmpty(name)) return Fail(queryId, "bad_arg");
+                        string updatedName;
+                        bool loggedIn;
                         lock (service.clients)
                         {
                             Name = Bound(name, 64);
-                            if (User != null) service.ClientsChanged(User.id);
+                            updatedName = Name;
+                            loggedIn = User != null;
+                            if (loggedIn) service.ClientsChanged(User.id);
                         }
-                        return new { resp = "ok", queryId, name = Name };
+                        if (loggedIn) service.listenTogether.OnClientNameChanged(this, updatedName);
+                        return new { resp = "ok", queryId, name = updatedName };
                     }
                     case "listenEvent":
                         lock (service.clients)
@@ -204,6 +211,17 @@ namespace MCloudServer
                     case "clientCommandResult":
                         if (User == null) return Fail(queryId, "no_login");
                         return await RelayCommand(cmd, json, queryId);
+                    case "lt.create":
+                    case "lt.join":
+                    case "lt.leave":
+                    case "lt.get":
+                    case "lt.updateState":
+                    case "lt.setControlMode":
+                    case "lt.transferHost":
+                    case "lt.calibrateStart":
+                    case "lt.calibrateApply":
+                        if (User == null) return Fail(queryId, "no_login");
+                        return service.listenTogether.HandleCommand(this, cmd, json, queryId);
                     default: return new { resp = "unknownCmd", queryId, unknownCmd = cmd };
                 }
             }
@@ -291,19 +309,37 @@ namespace MCloudServer
                 return new { resp = "ok", queryId, commandId };
             }
 
-            private void SetUser(User user, string token, string name = null)
+            private void SetUser(User user, string token, string name = null, bool isDisconnect = false)
             {
+                int? oldUserId;
+                int? newUserId;
+                string oldName;
+                string newName;
                 lock (service.clients)
                 {
-                    var oldUserId = User?.id;
-                    if (oldUserId != user?.id) PlayingState = null;
+                    oldUserId = User?.id;
+                    newUserId = user?.id;
+                    oldName = Name;
+                    if (oldUserId != newUserId) PlayingState = null;
                     if (User == null && user != null) service.clients.Add(this);
                     if (User != null && user == null) service.clients.Remove(this);
                     User = user;
                     Token = token;
                     if (!string.IsNullOrWhiteSpace(name)) Name = Bound(name.Trim(), 64);
-                    if (oldUserId.HasValue && oldUserId != user?.id) service.ClientsChanged(oldUserId.Value);
+                    newName = Name;
+                    if (oldUserId.HasValue && oldUserId != newUserId) service.ClientsChanged(oldUserId.Value);
                     if (user != null) service.ClientsChanged(user.id);
+                }
+                if (oldUserId.HasValue && oldUserId != newUserId)
+                {
+                    if (isDisconnect && newUserId == null)
+                        service.listenTogether.OnClientDisconnected(this);
+                    else
+                        service.listenTogether.OnClientLeft(this);
+                }
+                else if (oldUserId.HasValue && oldUserId == newUserId && newName != oldName)
+                {
+                    service.listenTogether.OnClientNameChanged(this, newName);
                 }
             }
 
