@@ -14,65 +14,82 @@ namespace MCloudServer
 {
     public class MessageService
     {
-        private readonly DbCtx dbCtx;
-        private readonly IServiceScope scope;
+        private readonly IServiceScopeFactory scopes;
         private readonly ILogger<MessageService> logger;
+        private readonly List<Client> clients = new();
+        private static long UtcNowMs => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-        private readonly List<Client> clients;
-
-        public MessageService(IServiceProvider services, ILogger<MessageService> logger)
+        public MessageService(IServiceScopeFactory scopes, ILogger<MessageService> logger)
         {
-            this.scope = services.CreateScope();
-            this.dbCtx = scope.ServiceProvider.GetService<DbCtx>();
+            this.scopes = scopes;
             this.logger = logger;
-            this.clients = new List<Client>();
         }
 
-        public Task HandleWebSocket(WebSocket ws)
-        {
-            var client = new Client(this, ws);
-            return client.Handle();
-        }
+        public Task HandleWebSocket(WebSocket ws) => new Client(this, ws).Handle();
 
         public void TriggerEvent(string evt, Func<Client, bool> condition = null)
-        {
-            TriggerEvent<object>(evt, condition, null);
-        }
+            => TriggerEvent<object>(evt, condition, null);
 
         public void TriggerEvent<T>(string evt, Func<Client, bool> condition, T data)
         {
-            lock (this.clients)
+            lock (clients)
             {
-                foreach (var c in this.clients)
-                {
-                    if (c.ListeningEvents.Contains(evt) && (condition == null || condition(c)))
-                    {
-                        c.SendEvent(evt, data);
-                    }
-                }
+                var recipients = clients.Where(c => c.ListeningEvents.Contains(evt) && (condition == null || condition(c))).ToArray();
+                if (recipients.Length == 0) return;
+                var message = EventMessage(evt, data);
+                foreach (var c in recipients)
+                    _ = c.TrySendEvent(c.User.id, evt, message);
             }
         }
 
-        private IServiceScope CreateScope()
+        private static byte[] EventMessage<T>(string evt, T data)
+            => JsonSerializer.SerializeToUtf8Bytes(new { cmd = "event", @event = evt, data });
+
+        // Read under the clients lock. Playing states are replaced in full on each update.
+        private ClientInfo[] GetClients(int userId) => clients.Where(c => c.User.id == userId)
+            .Select(c => new ClientInfo { id = c.Id, name = c.Name, playing = c.PlayingState }).ToArray();
+
+        private void ClientsChanged(int userId)
         {
-            return scope.ServiceProvider.CreateScope();
+            TriggerEvent("clients-changed", c => c.User.id == userId,
+                new { clients = GetClients(userId), serverTime = UtcNowMs });
         }
 
+        public class ClientInfo
+        {
+            public string id { get; set; }
+            public string name { get; set; }
+            public ClientPlayingState playing { get; set; }
+        }
 
+        public class ClientPlayingState : TrackLocationWithProfile
+        {
+            public string trackName { get; set; }
+            public string trackArtist { get; set; }
+            public string thumburl { get; set; }
+            public double length { get; set; }
+            public bool paused { get; set; }
+            public double positionSec { get; set; }
+            public double playbackRate { get; set; }
+            public double volume { get; set; }
+            public long anchorServerTime { get; set; }
+        }
 
         public class Client
         {
             private readonly MessageService service;
             private readonly WebSocket ws;
+            private readonly SemaphoreSlim sendGate = new(1, 1);
 
             public string Id { get; } = Guid.NewGuid().ToString("D");
-            public string Token { get; set; }
-            public string Name { get; set; } = "Client";
+            public string Token { get; private set; }
+            public string Name { get; private set; } = "Client";
             public User User { get; private set; }
-            public List<string> ListeningEvents { get; } = new List<string>();
+            public HashSet<string> ListeningEvents { get; } = new();
 
-            public TrackLocationWithProfile NowPlaying { get; set; }
-            public bool Paused { get; set; }
+            public ClientPlayingState PlayingState { get; private set; }
+            public TrackLocationWithProfile NowPlaying => PlayingState;
+            public bool Paused => PlayingState?.paused ?? false;
 
             public Client(MessageService service, WebSocket ws)
             {
@@ -86,19 +103,17 @@ namespace MCloudServer
                 {
                     while (true)
                     {
-                        var jsonDoc = await ReceiveJson();
+                        using var jsonDoc = await ReceiveJson();
                         if (jsonDoc == null)
                         {
-                            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "close normally", CancellationToken.None);
+                            await sendGate.WaitAsync();
+                            try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "close normally", CancellationToken.None); }
+                            finally { sendGate.Release(); }
                             return;
                         }
                         var json = jsonDoc.RootElement;
-                        var queryId = 0;
-                        if (json.TryGetProperty("queryId", out var q))
-                        {
-                            queryId = q.GetInt32();
-                        }
-                        object response = null;
+                        var queryId = json.TryGetProperty("queryId", out var q) ? q.GetInt32() : 0;
+                        object response;
                         try
                         {
                             response = await HandleMessage(json, queryId);
@@ -108,155 +123,187 @@ namespace MCloudServer
                             service.logger.LogError(ex, "Error handling message.");
                             response = new { resp = "error", queryId };
                         }
-
-                        if (response != null)
-                        {
-                            await SendJson(response, response.GetType());
-                        }
+                        var message = JsonSerializer.SerializeToUtf8Bytes(response);
+                        await sendGate.WaitAsync();
+                        try { await Send(message); }
+                        finally { sendGate.Release(); }
                     }
                 }
                 catch (OperationCanceledException) { }
-                catch (Exception ex)
-                {
-                    service.logger.LogError(ex, "Error in receiving loop.");
-                }
+                catch (WebSocketException ex) { service.logger.LogDebug(ex, "Client disconnected."); }
+                catch (Exception ex) { service.logger.LogError(ex, "Error in receiving loop."); }
                 finally
                 {
-                    if (this.User != null) SetUser(null, null);
+                    if (User != null) SetUser(null, null);
                 }
             }
+
+            private static string Text(JsonElement json, string key) => json.ValueKind == JsonValueKind.Object
+                && json.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+            private static string Bound(string s, int max)
+            {
+                if (s == null || s.Length <= max) return s;
+                return s.Substring(0, char.IsHighSurrogate(s[max - 1]) ? max - 1 : max);
+            }
+
+            private static double Number(JsonElement json, string key, double fallback) => json.ValueKind == JsonValueKind.Object
+                && json.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number
+                && v.TryGetDouble(out var d) && double.IsFinite(d) ? d : fallback;
+
+            private static object Fail(int queryId, string reason) => new { resp = "fail", queryId, reason };
 
             public async Task<object> HandleMessage(JsonElement json, int queryId)
             {
-                var cmd = json.GetProperty("cmd").GetString();
-                if (cmd == "login")
+                var cmd = Text(json, "cmd");
+                switch (cmd)
                 {
-                    var token = json.GetProperty("token").GetString();
-                    if (json.TryGetProperty("name", out var name))
+                    case "ping": return new { resp = "ok", queryId, serverTime = UtcNowMs };
+                    case "login":
                     {
-                        Name = name.GetString();
-                    }
-
-                    using (var scope = service.CreateScope())
-                    {
-                        var dbctx = scope.ServiceProvider.GetService<DbCtx>();
+                        var token = Text(json, "token");
+                        if (token == null) return new { resp = "fail", queryId };
+                        using var scope = service.scopes.CreateScope();
+                        var dbctx = scope.ServiceProvider.GetRequiredService<DbCtx>();
                         var r = await UserService.GetLoginFromToken(dbctx, token);
-                        if (r.User != null)
-                        {
-                            SetUser(r.User, token);
-                            return new
-                            {
-                                resp = "ok",
-                                queryId,
-                                uid = r.User.id,
-                                username = r.User.username
-                            };
-                        }
-                        else
-                        {
-                            return new { resp = "fail", queryId };
-                        }
+                        if (r.User == null) return new { resp = "fail", queryId };
+                        SetUser(r.User, token, Text(json, "name"));
+                        return new { resp = "ok", queryId, uid = User.id, User.username, clientId = Id, name = Name, serverTime = UtcNowMs };
                     }
-                }
-                else if (cmd == "listenEvent")
-                {
-                    var evts = json.GetProperty("events").EnumerateArray()
-                        .Select(x => x.GetString()).ToList();
-                    AddEvent(evts);
-                    return new { resp = "ok", queryId };
-                }
-                else if (cmd == "getClients")
-                {
-                    if (User == null) return new { resp = "fail", queryId, reason = "no_login" };
-                    return new
+                    case "logout":
+                        SetUser(null, null);
+                        return new { resp = "ok", queryId };
+                    case "setName":
                     {
-                        resp = "ok",
-                        queryId,
-                        clients = GetClients().Select(c => c.GetInfo())
-                    };
-                }
-                else if (cmd == "playingState")
-                {
-                    if (User == null) return new { resp = "fail", queryId, reason = "no_login" };
-                    NowPlaying = JsonSerializer.Deserialize<TrackLocationWithProfile>(
-                        json.GetProperty("nowPlaying").GetRawText()
-                    );
-                    Paused = json.GetProperty("paused").GetBoolean();
-                    var justStarted = json.GetProperty("justStarted").GetBoolean();
-                    if (justStarted) {
-                        using (var scope = service.CreateScope()) {
-                            var dbctx = scope.ServiceProvider.GetService<DbCtx>();
-                            var user = await dbctx.Users.FindAsync(User.id);
-                            await UsersController.PostPlaying(dbctx, user, NowPlaying);
-                            this.User = user;
+                        var name = Text(json, "name")?.Trim();
+                        if (string.IsNullOrEmpty(name)) return Fail(queryId, "bad_arg");
+                        lock (service.clients)
+                        {
+                            Name = Bound(name, 64);
+                            if (User != null) service.ClientsChanged(User.id);
                         }
+                        return new { resp = "ok", queryId, name = Name };
                     }
-                    return new { resp = "ok", queryId };
+                    case "listenEvent":
+                        lock (service.clients)
+                        {
+                            if (json.TryGetProperty("events", out var add) && add.ValueKind == JsonValueKind.Array)
+                                ListeningEvents.UnionWith(add.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()));
+                            if (json.TryGetProperty("remove", out var remove) && remove.ValueKind == JsonValueKind.Array)
+                                ListeningEvents.ExceptWith(remove.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()));
+                        }
+                        return new { resp = "ok", queryId };
+                    case "getClients":
+                        if (User == null) return Fail(queryId, "no_login");
+                        lock (service.clients)
+                            return new { resp = "ok", queryId, serverTime = UtcNowMs, clients = service.GetClients(User.id) };
+                    case "playingState":
+                        if (User == null) return Fail(queryId, "no_login");
+                        return await UpdatePlaying(json, queryId);
+                    case "clientCommand":
+                    case "clientCommandResult":
+                        if (User == null) return Fail(queryId, "no_login");
+                        return await RelayCommand(cmd, json, queryId);
+                    default: return new { resp = "unknownCmd", queryId, unknownCmd = cmd };
+                }
+            }
+
+            private async Task<object> UpdatePlaying(JsonElement json, int queryId)
+            {
+                ClientPlayingState state = null;
+                if (json.TryGetProperty("nowPlaying", out var now) && now.ValueKind == JsonValueKind.Object)
+                {
+                    var loc = now.Deserialize<TrackLocationWithProfile>();
+                    if (loc.trackid > 0)
+                    {
+                        json.TryGetProperty("trackInfo", out var info);
+                        state = new ClientPlayingState
+                        {
+                            listid = loc.listid,
+                            position = loc.position,
+                            trackid = loc.trackid,
+                            profile = loc.profile ?? "",
+                            trackName = Bound(Text(info, "name"), 256) ?? "",
+                            trackArtist = Bound(Text(info, "artist"), 256) ?? "",
+                            thumburl = Bound(Text(info, "thumburl"), 256) ?? "",
+                            length = Math.Max(0, Number(info, "length", 0)),
+                            paused = !json.TryGetProperty("paused", out var paused) || paused.GetBoolean(),
+                            positionSec = Math.Max(0, Number(json, "positionSec", 0)),
+                            playbackRate = Math.Clamp(Number(json, "playbackRate", 1), 0.25, 4),
+                            volume = Math.Clamp(Number(json, "volume", 1), 0, 1),
+                            anchorServerTime = UtcNowMs
+                        };
+                    }
+                }
+                if (state != null && json.TryGetProperty("justStarted", out var started) && started.GetBoolean())
+                {
+                    using var scope = service.scopes.CreateScope();
+                    var dbctx = scope.ServiceProvider.GetRequiredService<DbCtx>();
+                    var user = await dbctx.Users.FindAsync(User.id);
+                    await UsersController.PostPlaying(dbctx, user, state);
+                }
+                lock (service.clients)
+                {
+                    PlayingState = state;
+                    service.ClientsChanged(User.id);
+                }
+                return new { resp = "ok", queryId, serverTime = UtcNowMs };
+            }
+
+            private async Task<object> RelayCommand(string cmd, JsonElement json, int queryId)
+            {
+                var targetId = Text(json, "targetClientId");
+                if (string.IsNullOrWhiteSpace(targetId)) return Fail(queryId, "bad_arg");
+                if (json.TryGetProperty("commandId", out var id) && id.ValueKind != JsonValueKind.String)
+                    return Fail(queryId, "bad_arg");
+                var commandId = Text(json, "commandId");
+                var isCommand = cmd == "clientCommand";
+                var evt = isCommand ? "client-command" : "client-command-result";
+                object data;
+                if (isCommand)
+                {
+                    if (!json.TryGetProperty("command", out var command) || Text(command, "action") is not
+                        ("play" or "pause" or "togglePlay" or "seek" or "next" or "prev" or "setVolume" or "loadTrack"))
+                        return Fail(queryId, "bad_arg");
+                    if (string.IsNullOrWhiteSpace(commandId)) commandId = Guid.NewGuid().ToString("N");
+                    data = new { commandId, fromClientId = Id, fromClientName = Name, command = command.Clone(), serverTime = UtcNowMs };
                 }
                 else
                 {
-                    return new
-                    {
-                        resp = "unknownCmd",
-                        queryId,
-                        unknownCmd = cmd
-                    };
+                    if (string.IsNullOrWhiteSpace(commandId) || !json.TryGetProperty("ok", out var ok)
+                        || ok.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Fail(queryId, "bad_arg");
+                    data = new { commandId, fromClientId = Id, fromClientName = Name, ok = ok.GetBoolean(), error = Bound(Text(json, "error"), 256) };
                 }
+                Task<bool> delivery;
+                lock (service.clients)
+                {
+                    var target = service.clients.Find(c => c.Id == targetId && c.User.id == User.id);
+                    if (target == null || !target.ListeningEvents.Contains(evt))
+                    {
+                        if (!isCommand) return new { resp = "ok", queryId };
+                        return Fail(queryId, target == null ? "client_not_found" : "client_unsupported");
+                    }
+                    delivery = target.TrySendEvent(User.id, evt, EventMessage(evt, data));
+                }
+                var delivered = await delivery;
+                if (!isCommand) return new { resp = "ok", queryId };
+                if (!delivered) return Fail(queryId, "client_not_found");
+                return new { resp = "ok", queryId, commandId };
             }
 
-            private void AddEvent(List<string> evts)
+            private void SetUser(User user, string token, string name = null)
             {
                 lock (service.clients)
                 {
-                    foreach (var e in evts)
-                    {
-                        if (!ListeningEvents.Contains(e))
-                        {
-                            ListeningEvents.Add(e);
-                        }
-                    }
-                }
-            }
-
-            private List<Client> GetClients()
-            {
-                lock (service.clients)
-                {
-                    return service.clients.Where(x => x.User.id == this.User.id).ToList();
-                }
-            }
-
-            class Info
-            {
-                public string id;
-                public TrackLocation playing;
-            }
-
-            private Info GetInfo()
-            {
-                return new Info
-                {
-                    id = this.Id,
-                    playing = this.NowPlaying
-                };
-            }
-
-            public void SetUser(User user, string token)
-            {
-                if (this.User == user) return;
-                lock (service.clients)
-                {
-                    if (this.User == null)
-                    {
-                        service.clients.Add(this);
-                    }
-                    if (user == null)
-                    {
-                        service.clients.Remove(this);
-                    }
-                    this.User = user;
-                    this.Token = token;
-                    // TODO: add/removeClient event
+                    var oldUserId = User?.id;
+                    if (oldUserId != user?.id) PlayingState = null;
+                    if (User == null && user != null) service.clients.Add(this);
+                    if (User != null && user == null) service.clients.Remove(this);
+                    User = user;
+                    Token = token;
+                    if (!string.IsNullOrWhiteSpace(name)) Name = Bound(name.Trim(), 64);
+                    if (oldUserId.HasValue && oldUserId != user?.id) service.ClientsChanged(oldUserId.Value);
+                    if (user != null) service.ClientsChanged(user.id);
                 }
             }
 
@@ -302,50 +349,29 @@ namespace MCloudServer
                 return JsonDocument.Parse(r.Buffer);
             }
 
-            public Task SendEvent(string evt)
-            {
-                return SendJson(new
-                {
-                    cmd = "event",
-                    @event = evt
-                });
-            }
+            private Task Send(byte[] message) => ws.SendAsync(new ArraySegment<byte>(message), WebSocketMessageType.Text, true, CancellationToken.None);
 
-            public Task SendEvent<T>(string evt, T data)
+            internal async Task<bool> TrySendEvent(int userId, string evt, byte[] message)
             {
-                return SendJson(new
-                {
-                    cmd = "event",
-                    @event = evt,
-                    data
-                });
-            }
-
-            public Task SendJson<T>(T obj)
-            {
-                var buf = JsonSerializer.SerializeToUtf8Bytes<T>(obj);
-                return Send(buf, WebSocketMessageType.Text, true, CancellationToken.None);
-            }
-
-            public Task SendJson(object obj, Type type)
-            {
-                var buf = JsonSerializer.SerializeToUtf8Bytes(obj, type);
-                return Send(buf, WebSocketMessageType.Text, true, CancellationToken.None);
-            }
-
-            SemaphoreSlim semaphore = new SemaphoreSlim(1, 1);
-
-            public async Task Send(byte[] buf, WebSocketMessageType typ, bool endOfMessage, CancellationToken ct)
-            {
-                await semaphore.WaitAsync();
+                await sendGate.WaitAsync();
                 try
                 {
-                    await ws.SendAsync(buf, typ, endOfMessage, CancellationToken.None);
+                    // The target may have switched accounts while this send waited behind another frame.
+                    Task send;
+                    lock (service.clients)
+                    {
+                        if (User?.id != userId || !ListeningEvents.Contains(evt) || ws.State != WebSocketState.Open) return false;
+                        send = Send(message);
+                    }
+                    await send;
+                    return true;
                 }
-                finally
+                catch (Exception ex)
                 {
-                    semaphore.Release();
+                    service.logger.LogDebug(ex, "Could not deliver {Event} to {ClientId}.", evt, Id);
+                    return false;
                 }
+                finally { sendGate.Release(); }
             }
         }
     }
