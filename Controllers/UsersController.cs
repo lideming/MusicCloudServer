@@ -9,8 +9,6 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using MCloudServer;
 using System.IO;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Processing;
 using Microsoft.AspNetCore.Http.Extensions;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -375,11 +373,7 @@ namespace MCloudServer.Controllers
             var internalPath = "storage/pic/" + Guid.NewGuid().ToString("D") + ".avatar.128.jpg";
             var fsPath = _app.ResolveStoragePath(internalPath);
             Directory.CreateDirectory(Path.GetDirectoryName(fsPath));
-            using (var img = Image.Load(pic))
-            {
-                img.Mutate(p => p.Resize(128, 0));
-                img.SaveAsJpeg(fsPath);
-            }
+            ImageUtils.ResizeToJpeg(pic, 128, fsPath);
             login.avatar = new StoredFile
             {
                 path = internalPath,

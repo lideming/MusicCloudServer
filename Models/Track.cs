@@ -8,8 +8,6 @@ using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Query;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Processing;
 
 namespace MCloudServer
 {
@@ -173,11 +171,7 @@ namespace MCloudServer
             var fsPathSmall = fsPath + ".128.jpg";
             Directory.CreateDirectory(Path.GetDirectoryName(fsPath));
             File.WriteAllBytes(fsPath, picData);
-            using (var origPic = Image.Load(picData))
-            {
-                origPic.Mutate(p => p.Resize(128, 0));
-                origPic.SaveAsJpeg(fsPathSmall);
-            }
+            ImageUtils.ResizeToJpeg(picData, 128, fsPathSmall);
             this.thumbPictureFile = new StoredFile
             {
                 path = pathSmall,

@@ -6,8 +6,6 @@ using System.Threading.Tasks;
 using MCloudServer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Processing;
 
 class MigrationService
 {
@@ -38,13 +36,7 @@ class MigrationService
             {
                 var pathSmall = track.pictureFile.path + ".128.jpg";
                 var fsPathSmall = appService.ResolveStoragePath(pathSmall);
-                using (
-                    var origPic = Image.Load(appService.ResolveStoragePath(track.pictureFile.path))
-                )
-                {
-                    origPic.Mutate(p => p.Resize(128, 0));
-                    origPic.SaveAsJpeg(fsPathSmall);
-                }
+                ImageUtils.ResizeFileToJpeg(appService.ResolveStoragePath(track.pictureFile.path), 128, fsPathSmall);
                 track.thumbPictureFile = new StoredFile
                 {
                     path = pathSmall,
