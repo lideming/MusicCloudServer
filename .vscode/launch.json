@@ -9,7 +9,7 @@
             "type": "coreclr",
             "request": "launch",
             // "preLaunchTask": "build",
-            "program": "${workspaceFolder}/bin/Debug/net6.0/MCloudServer.dll",
+            "program": "${workspaceFolder}/bin/Debug/net10.0/MCloudServer.dll",
             "args": [],
             "cwd": "${workspaceFolder}",
             "stopAtEntry": false,

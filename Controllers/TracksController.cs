@@ -333,12 +333,12 @@ namespace MCloudServer.Controllers
         }
 
         private Task ReadTrackFileInfo(Track track) {
-            return Task.Run(() =>
+            return Task.Run(async () =>
             {
                 try
                 {
                     track.ReadTrackInfoFromFile(_app);
-                    track.ReadPicutreFromTrackFile(_app);
+                    await track.ReadPicutreFromTrackFile(_app);
                 }
                 catch (Exception e)
                 {

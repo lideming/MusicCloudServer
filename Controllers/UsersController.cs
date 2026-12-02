@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -315,7 +316,7 @@ namespace MCloudServer.Controllers
                     role = user.role == UserRole.SuperAdmin ? "admin" : "user",
                     token = newToken,
                     serverOptions = ServerConfig(),
-                }, new JsonSerializerOptions { IgnoreNullValues = true });
+                }, new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull });
             }
             else
             {

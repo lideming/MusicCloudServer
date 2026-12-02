@@ -59,7 +59,7 @@ if (!string.IsNullOrEmpty(myConfig.ForwardedFrom)) {
     services.Configure<ForwardedHeadersOptions>(options => {
         options.ForwardedHeaders =
             ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
-        options.KnownNetworks.Add(IPNetwork.Parse(myConfig.ForwardedFrom));
+        options.KnownIPNetworks.Add(System.Net.IPNetwork.Parse(myConfig.ForwardedFrom));
     });
 }
 
@@ -80,7 +80,7 @@ using (var scope = app.Services.CreateScope())
 
 // Configure middlewares
 app.Use((ctx, next) => {
-    ctx.Response.Headers.Add("Server", "MusicCloudServer");
+    ctx.Response.Headers.Server = "MusicCloudServer";
     return next();
 });
 app.UseForwardedHeaders();
@@ -136,7 +136,7 @@ if (string.IsNullOrEmpty(myConfig.StorageDir) == false)
     {
         if (ctx.Request.Path.StartsWithSegments("/api/storage"))
         {
-            ctx.Response.Headers.Add("Cache-Control", "public, max-age=31536000, immutable");
+            ctx.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
             await next();
             if (ctx.Response.StatusCode >= 300 && !ctx.Response.HasStarted) {
                 ctx.Response.Headers.Remove("Cache-Control");
@@ -177,10 +177,7 @@ app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.UseEndpoints(endpoints =>
-{
-    endpoints.MapControllers();
-});
+app.MapControllers();
 
 app.Run();
 
