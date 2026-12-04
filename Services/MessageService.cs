@@ -218,8 +218,11 @@ namespace MCloudServer
                     case "lt.updateState":
                     case "lt.setControlMode":
                     case "lt.transferHost":
-                    case "lt.calibrateStart":
-                    case "lt.calibrateApply":
+                    case "lt.musicStart":
+                    case "lt.musicReady":
+                    case "lt.musicMeasure":
+                    case "lt.musicCancel":
+                    case "lt.musicReset":
                         if (User == null) return Fail(queryId, "no_login");
                         return service.listenTogether.HandleCommand(this, cmd, json, queryId);
                     default: return new { resp = "unknownCmd", queryId, unknownCmd = cmd };

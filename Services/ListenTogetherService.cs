@@ -45,26 +45,7 @@ namespace MCloudServer
         public LtMemberInfo[] members { get; set; }
         public LtPlaybackState state { get; set; }
         public long? calibratedAt { get; set; }
-    }
-
-    public class LtCalibrateSlot
-    {
-        public string clientId { get; set; }
-        public string clientName { get; set; }
-        public int slotIndex { get; set; }
-        public long emitServerTime { get; set; }
-    }
-
-    public class LtCalibrateSchedule
-    {
-        public string roomId { get; set; }
-        public string calibrationId { get; set; }
-        public string listenerClientId { get; set; }
-        public string listenerClientName { get; set; }
-        public long startServerTime { get; set; }
-        public int slotSpacingMs { get; set; }
-        public LtCalibrateSlot[] slots { get; set; }
-        public long serverTime { get; set; }
+        public string activeCalibrationId { get; set; }
     }
 
     public class ListenTogetherService : IDisposable
@@ -107,8 +88,9 @@ namespace MCloudServer
                 "lt.updateState" => HandleUpdateState(client, json, queryId),
                 "lt.setControlMode" => HandleSetControlMode(client, json, queryId),
                 "lt.transferHost" => HandleTransferHost(client, json, queryId),
-                "lt.calibrateStart" => HandleCalibrateStart(client, json, queryId),
-                "lt.calibrateApply" => HandleCalibrateApply(client, json, queryId),
+                "lt.musicStart" => HandleMusicStart(client, json, queryId),
+                "lt.musicReady" or "lt.musicMeasure" or "lt.musicCancel" => HandleMusicRound(client, cmd, json, queryId),
+                "lt.musicReset" => HandleMusicReset(client, json, queryId),
                 _ => new { resp = "unknownCmd", queryId, unknownCmd = cmd }
             };
         }
@@ -258,6 +240,7 @@ namespace MCloudServer
                     SyncDelayMs = 0
                 });
                 clientRooms[client.Id] = roomId;
+                InvalidateMusic(room);
 
                 if (room.HostClientId == null && room.PendingHostUserId.HasValue && room.PendingHostUserId.Value == user.id)
                 {
@@ -315,6 +298,7 @@ namespace MCloudServer
                 if (room.ControlMode != "all" && room.HostClientId != client.Id)
                     return Fail(queryId, "not_allowed");
 
+                InvalidateMusic(room);
                 room.Revision++;
                 revision = room.Revision;
                 var state = ParsePlaybackState(json, revision, anchorServerTime: now, updatedByClientId: client.Id);
@@ -396,196 +380,152 @@ namespace MCloudServer
             return new { resp = "ok", queryId, room = snapshot, serverTime = now };
         }
 
-        private object HandleCalibrateStart(MessageService.Client client, JsonElement json, int queryId)
+        // Only numeric arrival differences cross the room boundary. The recording and
+        // the clean music reference stay on the device whose user granted mic access.
+        private sealed class MusicRun
         {
-            var leadInMs = Math.Clamp(IntNumber(json, "leadInMs", 1200), 500, 3000);
-            var slotSpacingMs = Math.Clamp(IntNumber(json, "slotSpacingMs", 600), 300, 1200);
-            var now = UtcNowMs;
-
-            LtCalibrateSchedule schedule;
-            PendingBroadcast broadcast;
-
-            lock (gate)
-            {
-                if (!TryGetClientRoomLocked(client.Id, out var room))
-                    return Fail(queryId, "not_in_room");
-
-                if (room.Members.Count < 2)
-                    return Fail(queryId, "need_more_members");
-
-                var listener = room.Members.Find(m => m.ClientId == client.Id);
-                if (listener == null)
-                    return Fail(queryId, "not_in_room");
-
-                var calibrationId = Guid.NewGuid().ToString("N");
-                var startServerTime = now + leadInMs;
-
-                var orderedMembers = new List<Member>(room.Members.Count) { listener };
-                foreach (var member in room.Members)
-                {
-                    if (member.ClientId != listener.ClientId)
-                        orderedMembers.Add(member);
-                }
-
-                var slots = new LtCalibrateSlot[orderedMembers.Count];
-                for (var i = 0; i < orderedMembers.Count; i++)
-                {
-                    var m = orderedMembers[i];
-                    slots[i] = new LtCalibrateSlot
-                    {
-                        clientId = m.ClientId,
-                        clientName = m.ClientName,
-                        slotIndex = i,
-                        emitServerTime = startServerTime + (long)i * slotSpacingMs
-                    };
-                }
-
-                room.ActiveCalibrationId = calibrationId;
-                room.ActiveCalibrationListenerId = listener.ClientId;
-
-                schedule = new LtCalibrateSchedule
-                {
-                    roomId = room.RoomId,
-                    calibrationId = calibrationId,
-                    listenerClientId = listener.ClientId,
-                    listenerClientName = listener.ClientName,
-                    startServerTime = startServerTime,
-                    slotSpacingMs = slotSpacingMs,
-                    slots = slots,
-                    serverTime = now
-                };
-
-                broadcast = new PendingBroadcast(
-                    SnapshotTargetsLocked(room),
-                    "lt-calibrate-schedule",
-                    schedule);
-            }
-
-            Dispatch(broadcast);
-            return new { resp = "ok", queryId, schedule };
+            public string Id;
+            public string[] Clients; // listener is slot zero
+            public int Round = 1;
+            public long Deadline;
+            public Dictionary<string, double> Ready = new(StringComparer.Ordinal);
+            public double[] Proposed;
+            public double[] Intrinsic;
         }
 
-        private object HandleCalibrateApply(MessageService.Client client, JsonElement json, int queryId)
+        private static PendingBroadcast PrepareMusic(Room room)
         {
-            var reset = Bool(json, "reset", false);
-            var now = UtcNowMs;
+            var run = room.Music;
+            run.Ready.Clear();
+            run.Deadline = UtcNowMs + 30000;
+            return new PendingBroadcast(SnapshotTargetsLocked(room), "lt-music-prepare", new {
+                roomId = room.RoomId, calibrationId = run.Id, round = run.Round,
+                revision = room.Revision, clients = run.Clients, delays = run.Proposed
+            });
+        }
 
-            if (reset)
-            {
-                LtRoomSnapshot resetSnapshot;
-                BroadcastTarget[] targets;
-                string roomId;
-
-                lock (gate)
-                {
-                    if (!TryGetClientRoomLocked(client.Id, out var room))
-                        return Fail(queryId, "not_in_room");
-
-                    foreach (var m in room.Members)
-                    {
-                        m.AcousticOffsetMs = null;
-                        m.SyncDelayMs = 0;
-                    }
-                    room.CalibratedAt = null;
-                    room.ActiveCalibrationId = null;
-                    room.ActiveCalibrationListenerId = null;
-
-                    roomId = room.RoomId;
-                    resetSnapshot = BuildSnapshotLocked(room);
-                    targets = SnapshotTargetsLocked(room);
-                }
-
-                Broadcast(targets, "lt-calibrate-result", new { roomId, reset = true, room = resetSnapshot, serverTime = now });
-                Broadcast(targets, "lt-room-updated", new { room = resetSnapshot, serverTime = now });
-                return new { resp = "ok", queryId, room = resetSnapshot, serverTime = now };
-            }
-
-            var calibrationId = Text(json, "calibrationId");
-            var verifyChimeDelayMs = Math.Clamp(IntNumber(json, "verifyChimeDelayMs", 900), 300, 2500);
-
-            LtRoomSnapshot snapshot;
-            BroadcastTarget[] applyTargets;
-            string appliedRoomId;
-            long verifyChimeServerTime;
-
+        private object HandleMusicStart(MessageService.Client client, JsonElement json, int queryId)
+        {
+            var id = Text(json, "calibrationId");
+            if (!Guid.TryParseExact(id, "D", out _)) return Fail(queryId, "bad_arg");
+            PendingBroadcast broadcast;
             lock (gate)
             {
-                if (!TryGetClientRoomLocked(client.Id, out var room))
-                    return Fail(queryId, "not_in_room");
+                if (!TryGetClientRoomLocked(client.Id, out var room) || room.RoomId != Text(json, "roomId")) return Fail(queryId, "not_in_room");
+                if (room.State?.paused != false || room.Revision != IntNumber(json, "revision", -1)) return Fail(queryId, "playback_changed");
+                if (room.Members.Count is < 2 or > 4) return Fail(queryId, "device_count");
+                if (room.Music != null && room.Music.Deadline >= UtcNowMs) return Fail(queryId, "calibration_busy");
+                room.Music = new MusicRun { Id = id, Clients = room.Members.OrderByDescending(m => m.ClientId == client.Id).Select(m => m.ClientId).ToArray() };
+                broadcast = PrepareMusic(room);
+            }
+            Dispatch(broadcast);
+            return new { resp = "ok", queryId };
+        }
 
-                if (string.IsNullOrEmpty(calibrationId)
-                    || !string.Equals(calibrationId, room.ActiveCalibrationId, StringComparison.Ordinal)
-                    || !string.Equals(client.Id, room.ActiveCalibrationListenerId, StringComparison.Ordinal))
+        private static PendingBroadcast FinishMusic(Room room, string error = null)
+        {
+            var id = room.Music.Id;
+            room.Music = null;
+            return new PendingBroadcast(SnapshotTargetsLocked(room), "lt-music-result", new {
+                roomId = room.RoomId, calibrationId = id, error, room = BuildSnapshotLocked(room)
+            });
+        }
+
+        private object HandleMusicRound(MessageService.Client client, string cmd, JsonElement json, int queryId)
+        {
+            PendingBroadcast? broadcast = null;
+            lock (gate)
+            {
+                if (!TryGetClientRoomLocked(client.Id, out var room)) return Fail(queryId, "not_in_room");
+                var run = room.Music;
+                var id = Text(json, "calibrationId");
+                // A local stop/seek can race the listener's final report. If it
+                // won the lock second, revoke exactly the now-invalid result.
+                if (cmd == "lt.musicCancel" && id != null && room.VerifiedMusicId == id)
                 {
-                    return Fail(queryId, "invalid_calibration");
+                    InvalidateMusic(room);
+                    broadcast = BuildRoomUpdatedBroadcastLocked(room, UtcNowMs);
                 }
-
-                if (!json.TryGetProperty("offsets", out var offsetsProp) || offsetsProp.ValueKind != JsonValueKind.Array)
-                    return Fail(queryId, "bad_arg");
-
-                var memberById = new Dictionary<string, Member>(room.Members.Count, StringComparer.Ordinal);
-                foreach (var m in room.Members)
-                    memberById[m.ClientId] = m;
-
-                var matchedOffsets = new Dictionary<string, double>(StringComparer.Ordinal);
-                foreach (var item in offsetsProp.EnumerateArray())
+                else if (run == null || run.Id != id) return Fail(queryId, "invalid_calibration");
+                else
                 {
-                    if (item.ValueKind != JsonValueKind.Object)
-                        return Fail(queryId, "bad_arg");
-
-                    var itemClientId = Text(item, "clientId");
-                    if (string.IsNullOrWhiteSpace(itemClientId)
-                        || !item.TryGetProperty("offsetMs", out var offsetProp)
-                        || offsetProp.ValueKind != JsonValueKind.Number
-                        || !offsetProp.TryGetDouble(out var rawOffset)
-                        || !double.IsFinite(rawOffset))
+                    var slot = Array.IndexOf(run.Clients, client.Id);
+                    if (slot < 0) return Fail(queryId, "not_allowed");
+                    if (run.Deadline < UtcNowMs || cmd == "lt.musicCancel")
+                        broadcast = FinishMusic(room, "calibration_interrupted");
+                    else if (run.Round != IntNumber(json, "round", 0)) return Fail(queryId, "invalid_round");
+                    else if (cmd == "lt.musicReady")
                     {
-                        return Fail(queryId, "bad_arg");
-                    }
-
-                    if (memberById.ContainsKey(itemClientId))
-                        matchedOffsets[itemClientId] = Math.Clamp(rawOffset, -2000, 2000);
-                }
-
-                if (matchedOffsets.Count == 0)
-                    return Fail(queryId, "bad_arg");
-
-                var maxOffset = matchedOffsets.Values.Max();
-                foreach (var m in room.Members)
-                {
-                    if (matchedOffsets.TryGetValue(m.ClientId, out var offsetMs))
-                    {
-                        m.AcousticOffsetMs = offsetMs;
-                        m.SyncDelayMs = Math.Clamp(Math.Round(maxOffset - offsetMs, 2), 0, 2000);
+                        var delay = Number(json, "delayMs", -1);
+                        if (delay < 0 || delay > 2000 || (run.Round == 2 && Math.Abs(delay - run.Proposed[slot]) > 0.01)) return Fail(queryId, "bad_delay");
+                        if (run.Ready.TryAdd(client.Id, delay) && run.Ready.Count == run.Clients.Length)
+                            broadcast = new PendingBroadcast(SnapshotTargetsLocked(room), "lt-music-capture", new { roomId = room.RoomId, calibrationId = run.Id, round = run.Round });
                     }
                     else
                     {
-                        m.AcousticOffsetMs = null;
-                        m.SyncDelayMs = 0;
+                        if (slot != 0 || run.Ready.Count != run.Clients.Length) return Fail(queryId, "not_ready");
+                        if (!json.TryGetProperty("lagsMs", out var lags) || lags.ValueKind != JsonValueKind.Array || lags.GetArrayLength() != run.Clients.Length) return Fail(queryId, "bad_arg");
+                        var values = new double[run.Clients.Length];
+                        var i = 0;
+                        foreach (var v in lags.EnumerateArray()) {
+                            if (v.ValueKind != JsonValueKind.Number || !v.TryGetDouble(out values[i]) || !double.IsFinite(values[i]) || Math.Abs(values[i]) > 30000) return Fail(queryId, "bad_arg");
+                            i++;
+                        }
+                        broadcast = ApplyMeasurement(room, run, values);
                     }
                 }
+            }
+            Dispatch(broadcast);
+            return new { resp = "ok", queryId };
+        }
 
-                room.CalibratedAt = now;
-                room.ActiveCalibrationId = null;
-                room.ActiveCalibrationListenerId = null;
-
-                verifyChimeServerTime = now + verifyChimeDelayMs;
-                appliedRoomId = room.RoomId;
-                snapshot = BuildSnapshotLocked(room);
-                applyTargets = SnapshotTargetsLocked(room);
+        private static PendingBroadcast ApplyMeasurement(Room room, MusicRun run, double[] arrivals)
+        {
+            if (run.Round == 1)
+            {
+                // Remove the delay already in the signal path (including local trim).
+                // This lets a subsequent calibration reduce as well as add delay.
+                run.Intrinsic = arrivals.Select((v, i) => v - run.Ready[run.Clients[i]]).ToArray();
+                var slowest = run.Intrinsic.Max();
+                run.Proposed = run.Intrinsic.Select(v => Math.Round(slowest - v, 2)).ToArray();
+                if (run.Proposed.Max() > 2000) return FinishMusic(room, "delay_out_of_range");
+                run.Round = 2;
+                return PrepareMusic(room);
             }
 
-            Broadcast(applyTargets, "lt-calibrate-result", new
+            if (arrivals.Max() - arrivals.Min() > 5) return FinishMusic(room, "verification_failed");
+            foreach (var member in room.Members)
             {
-                roomId = appliedRoomId,
-                calibrationId,
-                reset = false,
-                verifyChimeServerTime,
-                room = snapshot,
-                serverTime = now
-            });
-            Broadcast(applyTargets, "lt-room-updated", new { room = snapshot, serverTime = now });
-            return new { resp = "ok", queryId, verifyChimeServerTime, room = snapshot, serverTime = now };
+                var i = Array.IndexOf(run.Clients, member.ClientId);
+                member.SyncDelayMs = run.Proposed[i];
+                member.AcousticOffsetMs = Math.Round(run.Intrinsic[i] - run.Intrinsic[0], 2);
+            }
+            room.VerifiedMusicId = run.Id;
+            room.CalibratedAt = UtcNowMs;
+            return FinishMusic(room);
+        }
+
+        private static void InvalidateMusic(Room room)
+        {
+            room.Music = null;
+            room.VerifiedMusicId = null;
+            room.CalibratedAt = null;
+            foreach (var m in room.Members) { m.AcousticOffsetMs = null; m.SyncDelayMs = 0; }
+        }
+
+        private object HandleMusicReset(MessageService.Client client, JsonElement json, int queryId)
+        {
+            PendingBroadcast broadcast;
+            lock (gate)
+            {
+                if (!TryGetClientRoomLocked(client.Id, out var room)) return Fail(queryId, "not_in_room");
+                // A delayed discontinuity from an old segment must not reset a newer run.
+                if (room.RoomId != Text(json, "roomId") || room.CalibratedAt != Number(json, "calibratedAt", -1)) return Fail(queryId, "stale_calibration");
+                InvalidateMusic(room);
+                broadcast = BuildRoomUpdatedBroadcastLocked(room, UtcNowMs);
+            }
+            Dispatch(broadcast);
+            return new { resp = "ok", queryId };
         }
 
         private PendingBroadcast? RemoveClientLocked(string clientId, bool startGraceOnHostDisconnect)
@@ -602,11 +542,7 @@ namespace MCloudServer
             var member = room.Members[memberIndex];
             room.Members.RemoveAt(memberIndex);
 
-            if (string.Equals(room.ActiveCalibrationListenerId, clientId, StringComparison.Ordinal))
-            {
-                room.ActiveCalibrationId = null;
-                room.ActiveCalibrationListenerId = null;
-            }
+            InvalidateMusic(room);
 
             if (room.Members.Count == 0)
             {
@@ -734,7 +670,8 @@ namespace MCloudServer
                 controlMode = room.ControlMode,
                 members = members,
                 state = room.State,
-                calibratedAt = room.CalibratedAt
+                calibratedAt = room.CalibratedAt,
+                activeCalibrationId = room.Music?.Id
             };
         }
 
@@ -840,8 +777,8 @@ namespace MCloudServer
             public long Revision;
             public LtPlaybackState State;
             public long? CalibratedAt;
-            public string ActiveCalibrationId;
-            public string ActiveCalibrationListenerId;
+            public string VerifiedMusicId;
+            public MusicRun Music;
             public readonly List<Member> Members = new();
         }
 
