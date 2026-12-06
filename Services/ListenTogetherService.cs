@@ -226,6 +226,8 @@ namespace MCloudServer
 
                 if (currentRoomId != null)
                 {
+                    if (json.TryGetProperty("onlyIfFree", out var onlyIfFree) && onlyIfFree.ValueKind == JsonValueKind.True)
+                        return Fail(queryId, "already_in_room");
                     oldRoomBroadcast = RemoveClientLocked(client.Id, startGraceOnHostDisconnect: false);
                 }
 

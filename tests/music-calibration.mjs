@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-async function client(t) {
+async function client(t, token = process.env.WS_TOKEN) {
   const socket = new WebSocket(process.env.WS_URL);
   t.after(() => socket.close());
   await new Promise((resolve, reject) => {
@@ -11,9 +11,15 @@ async function client(t) {
     socket.onerror = reject;
   });
   const pending = new Map();
+  const listeners = new Map();
+  const nextEvent = (name) => new Promise((resolve) => listeners.set(name, resolve));
   let id = 0;
   socket.onmessage = ({ data }) => {
     const reply = JSON.parse(data);
+    if (reply.cmd === "event" && listeners.has(reply.event)) {
+      listeners.get(reply.event)(reply.data);
+      listeners.delete(reply.event);
+    }
     if (pending.has(reply.queryId)) {
       pending.get(reply.queryId)(reply);
       pending.delete(reply.queryId);
@@ -24,10 +30,39 @@ async function client(t) {
       pending.set(++id, resolve);
       socket.send(JSON.stringify({ cmd, queryId: id, ...args }));
     });
-  const login = await send("login", { token: `Bearer ${process.env.WS_TOKEN}` });
+  const login = await send("login", { token: `Bearer ${token}` });
   assert.equal(login.resp, "ok");
-  return { send, clientId: login.clientId };
+  return { send, nextEvent, clientId: login.clientId };
 }
+
+test("same-account devices relay room invitations and never displace an occupied player", {timeout: 10000}, async t => {
+  const [a, b] = await Promise.all([client(t), client(t)]);
+  await a.send("listenEvent", {events: ["client-command-result"]});
+  await b.send("listenEvent", {events: ["client-command"]});
+  const invite = b.nextEvent("client-command");
+  const request = (sender, action) => sender.send("clientCommand", {targetClientId: b.clientId, command: action});
+  const ack = await request(a, {action: "inviteToRoom"});
+  assert.equal(ack.resp, "ok");
+  assert.equal((await invite).fromClientId, a.clientId);
+  const roomId = (await b.send("lt.create")).room.roomId;
+  const answer = a.nextEvent("client-command-result");
+  await b.send("clientCommandResult", {targetClientId: a.clientId, commandId: ack.commandId, ok: true, roomId});
+  assert.equal((await answer).roomId, roomId);
+  const join = b.nextEvent("client-command");
+  assert.equal((await request(a, {action: "joinRoom", roomId})).resp, "ok");
+  assert.equal((await join).command.roomId, roomId);
+  assert.equal((await request(a, {action: "joinRoom"})).reason, "bad_arg");
+  if (process.env.WS_OTHER_TOKEN) {
+    const other = await client(t, process.env.WS_OTHER_TOKEN);
+    assert.equal((await request(other, {action: "inviteToRoom"})).reason, "client_not_found");
+  }
+  assert.equal((await a.send("lt.join", {roomId, onlyIfFree: true})).room.members.length, 2);
+  assert.equal((await a.send("lt.join", {roomId, onlyIfFree: true})).room.members.length, 2);
+  const another = (await b.send("lt.create")).room.roomId;
+  assert.equal((await a.send("lt.join", {roomId: another, onlyIfFree: true})).reason, "already_in_room");
+  assert.equal((await a.send("lt.get")).room.roomId, roomId);
+  assert.equal((await a.send("lt.join", {roomId: another})).room.roomId, another);
+});
 
 test(
   "music compensation uses signed residuals, confirms a second capture and preserves the prior result on failure",

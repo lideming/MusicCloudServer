@@ -283,8 +283,10 @@ namespace MCloudServer
                 object data;
                 if (isCommand)
                 {
-                    if (!json.TryGetProperty("command", out var command) || Text(command, "action") is not
-                        ("play" or "pause" or "togglePlay" or "seek" or "next" or "prev" or "setVolume" or "loadTrack"))
+                    if (!json.TryGetProperty("command", out var command)) return Fail(queryId, "bad_arg");
+                    var action = Text(command, "action");
+                    if (action is not ("play" or "pause" or "togglePlay" or "seek" or "next" or "prev" or "setVolume" or "loadTrack" or "joinRoom" or "inviteToRoom") ||
+                        (action == "joinRoom" && string.IsNullOrWhiteSpace(Text(command, "roomId"))))
                         return Fail(queryId, "bad_arg");
                     if (string.IsNullOrWhiteSpace(commandId)) commandId = Guid.NewGuid().ToString("N");
                     data = new { commandId, fromClientId = Id, fromClientName = Name, command = command.Clone(), serverTime = UtcNowMs };
@@ -293,7 +295,7 @@ namespace MCloudServer
                 {
                     if (string.IsNullOrWhiteSpace(commandId) || !json.TryGetProperty("ok", out var ok)
                         || ok.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Fail(queryId, "bad_arg");
-                    data = new { commandId, fromClientId = Id, fromClientName = Name, ok = ok.GetBoolean(), error = Bound(Text(json, "error"), 256) };
+                    data = new { commandId, fromClientId = Id, fromClientName = Name, ok = ok.GetBoolean(), error = Bound(Text(json, "error"), 256), roomId = ok.GetBoolean() ? Bound(Text(json, "roomId"), 32) : null };
                 }
                 Task<bool> delivery;
                 lock (service.clients)
