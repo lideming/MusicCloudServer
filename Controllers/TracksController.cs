@@ -174,9 +174,13 @@ namespace MCloudServer.Controllers
                 {
                      await _context.SaveChangesAsync();
                 }
-                catch (DbUpdateConcurrencyException)
+                catch (DbUpdateException)
                 {
-                    logger.LogWarning("Saving loudness and DbUpdateConcurrencyException");
+                    // Two devices can finish computing the same new track concurrently.
+                    // Return the committed copy; propagate failures unrelated to that race.
+                    var saved = await _context.TrackAudioInfos.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id);
+                    if (saved == null) throw;
+                    info = saved;
                 }
             }
             return new FileStreamResult(new MemoryStream(info.Peaks, false), "application/octet-stream");
