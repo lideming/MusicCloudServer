@@ -47,6 +47,31 @@ namespace MCloudServer
         internal static byte[] EventMessage<T>(string evt, T data)
             => JsonSerializer.SerializeToUtf8Bytes(new { cmd = "event", @event = evt, data });
 
+        internal bool TryGetSameAccountClient(
+            int userId,
+            string clientId,
+            out Client target,
+            out string clientName,
+            out ClientPlayingState playing,
+            out bool supportsListenTogether)
+        {
+            lock (clients)
+            {
+                target = clients.Find(c => c.Id == clientId && c.User?.id == userId);
+                if (target == null)
+                {
+                    clientName = null;
+                    playing = null;
+                    supportsListenTogether = false;
+                    return false;
+                }
+                clientName = target.Name;
+                playing = target.PlayingState;
+                supportsListenTogether = target.ListeningEvents.Contains("lt-room-updated");
+                return true;
+            }
+        }
+
         // Read under the clients lock. Playing states are replaced in full on each update.
         private ClientInfo[] GetClients(int userId) => clients.Where(c => c.User.id == userId)
             .Select(c => new ClientInfo { id = c.Id, name = c.Name, playing = c.PlayingState }).ToArray();
@@ -82,11 +107,12 @@ namespace MCloudServer
             private readonly MessageService service;
             private readonly WebSocket ws;
             private readonly SemaphoreSlim sendGate = new(1, 1);
+            private volatile User user;
 
             public string Id { get; } = Guid.NewGuid().ToString("D");
             public string Token { get; private set; }
             public string Name { get; private set; } = "Client";
-            public User User { get; private set; }
+            public User User { get => user; private set => user = value; }
             public HashSet<string> ListeningEvents { get; } = new();
 
             public ClientPlayingState PlayingState { get; private set; }
@@ -225,6 +251,12 @@ namespace MCloudServer
                     case "lt.musicReset":
                         if (User == null) return Fail(queryId, "no_login");
                         return service.listenTogether.HandleCommand(this, cmd, json, queryId);
+                    case "lt.addClient":
+                        if (User == null) return Fail(queryId, "no_login");
+                        return service.listenTogether.HandleAddClient(this, service, json, queryId);
+                    case "lt.removeClient":
+                        if (User == null) return Fail(queryId, "no_login");
+                        return service.listenTogether.HandleRemoveClient(this, json, queryId);
                     default: return new { resp = "unknownCmd", queryId, unknownCmd = cmd };
                 }
             }
@@ -285,8 +317,7 @@ namespace MCloudServer
                 {
                     if (!json.TryGetProperty("command", out var command)) return Fail(queryId, "bad_arg");
                     var action = Text(command, "action");
-                    if (action is not ("play" or "pause" or "togglePlay" or "seek" or "next" or "prev" or "setVolume" or "loadTrack" or "joinRoom" or "inviteToRoom") ||
-                        (action == "joinRoom" && string.IsNullOrWhiteSpace(Text(command, "roomId"))))
+                    if (action is not ("play" or "pause" or "togglePlay" or "seek" or "next" or "prev" or "setVolume" or "loadTrack"))
                         return Fail(queryId, "bad_arg");
                     if (string.IsNullOrWhiteSpace(commandId)) commandId = Guid.NewGuid().ToString("N");
                     data = new { commandId, fromClientId = Id, fromClientName = Name, command = command.Clone(), serverTime = UtcNowMs };
@@ -295,7 +326,7 @@ namespace MCloudServer
                 {
                     if (string.IsNullOrWhiteSpace(commandId) || !json.TryGetProperty("ok", out var ok)
                         || ok.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Fail(queryId, "bad_arg");
-                    data = new { commandId, fromClientId = Id, fromClientName = Name, ok = ok.GetBoolean(), error = Bound(Text(json, "error"), 256), roomId = ok.GetBoolean() ? Bound(Text(json, "roomId"), 32) : null };
+                    data = new { commandId, fromClientId = Id, fromClientName = Name, ok = ok.GetBoolean(), error = Bound(Text(json, "error"), 256) };
                 }
                 Task<bool> delivery;
                 lock (service.clients)

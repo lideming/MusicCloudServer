@@ -226,8 +226,6 @@ namespace MCloudServer
 
                 if (currentRoomId != null)
                 {
-                    if (json.TryGetProperty("onlyIfFree", out var onlyIfFree) && onlyIfFree.ValueKind == JsonValueKind.True)
-                        return Fail(queryId, "already_in_room");
                     oldRoomBroadcast = RemoveClientLocked(client.Id, startGraceOnHostDisconnect: false);
                 }
 
@@ -272,6 +270,186 @@ namespace MCloudServer
             }
             Dispatch(broadcast);
             return new { resp = "ok", queryId };
+        }
+
+        public object HandleAddClient(MessageService.Client client, MessageService messageService, JsonElement json, int queryId)
+        {
+            var targetClientId = Text(json, "targetClientId")?.Trim();
+            if (string.IsNullOrEmpty(targetClientId) || string.Equals(targetClientId, client.Id, StringComparison.Ordinal))
+                return Fail(queryId, "bad_arg");
+
+            var controlMode = "host";
+            if (json.TryGetProperty("controlMode", out var modeProp) && modeProp.ValueKind != JsonValueKind.Null)
+            {
+                if (modeProp.ValueKind != JsonValueKind.String) return Fail(queryId, "bad_arg");
+                controlMode = modeProp.GetString();
+                if (controlMode is not ("host" or "all")) return Fail(queryId, "bad_arg");
+            }
+
+            var user = client.User;
+            if (!messageService.TryGetSameAccountClient(
+                    user.id,
+                    targetClientId,
+                    out var target,
+                    out var targetName,
+                    out var targetPlaying,
+                    out var supportsListenTogether))
+                return Fail(queryId, "client_not_found");
+
+            if (!supportsListenTogether)
+                return Fail(queryId, "client_unsupported");
+
+            var clientName = client.Name;
+            var now = UtcNowMs;
+            LtPlaybackState callerInitial = null;
+            if (json.TryGetProperty("initialState", out var initProp) && initProp.ValueKind == JsonValueKind.Object)
+                callerInitial = ParsePlaybackState(initProp, revision: 1, anchorServerTime: now, updatedByClientId: client.Id);
+
+            PendingBroadcast? broadcast = null;
+            LtRoomSnapshot snapshot;
+            lock (gate)
+            {
+                if (target.User?.id != user.id)
+                    return Fail(queryId, "client_not_found");
+
+                TryGetClientRoomLocked(client.Id, out var callerRoom);
+                TryGetClientRoomLocked(target.Id, out var targetRoom);
+
+                if (callerRoom != null && callerRoom == targetRoom)
+                {
+                    snapshot = BuildSnapshotLocked(callerRoom);
+                    return new { resp = "ok", queryId, room = snapshot, serverTime = now };
+                }
+
+                if (callerRoom != null && targetRoom != null)
+                    return Fail(queryId, "already_in_room");
+
+                Room room;
+                if (callerRoom != null)
+                {
+                    room = callerRoom;
+                    room.Members.Add(new Member
+                    {
+                        Client = target,
+                        ClientId = target.Id,
+                        UserId = user.id,
+                        Username = user.username,
+                        ClientName = targetName,
+                        AcousticOffsetMs = null,
+                        SyncDelayMs = 0
+                    });
+                    clientRooms[target.Id] = room.RoomId;
+                    InvalidateMusic(room);
+                }
+                else if (targetRoom != null)
+                {
+                    room = targetRoom;
+                    room.Members.Add(new Member
+                    {
+                        Client = client,
+                        ClientId = client.Id,
+                        UserId = user.id,
+                        Username = user.username,
+                        ClientName = clientName,
+                        AcousticOffsetMs = null,
+                        SyncDelayMs = 0
+                    });
+                    clientRooms[client.Id] = room.RoomId;
+                    InvalidateMusic(room);
+
+                    if (room.HostClientId == null && room.PendingHostUserId.HasValue && room.PendingHostUserId.Value == user.id)
+                    {
+                        room.HostClientId = client.Id;
+                        room.PendingHostUserId = null;
+                        CancelHostGraceTimerLocked(room);
+                    }
+                }
+                else
+                {
+                    var targetInitial = FromClientPlayingState(targetPlaying, revision: 1, fallbackServerTime: now, updatedByClientId: target.Id);
+                    var initialState = targetInitial != null && (callerInitial == null || (callerInitial.paused && !targetInitial.paused))
+                        ? targetInitial
+                        : callerInitial;
+
+                    var roomId = GenerateUniqueRoomIdLocked();
+                    room = new Room
+                    {
+                        RoomId = roomId,
+                        HostClientId = client.Id,
+                        ControlMode = controlMode,
+                        Revision = initialState != null ? 1 : 0,
+                        State = initialState
+                    };
+                    room.Members.Add(new Member
+                    {
+                        Client = client,
+                        ClientId = client.Id,
+                        UserId = user.id,
+                        Username = user.username,
+                        ClientName = clientName,
+                        AcousticOffsetMs = null,
+                        SyncDelayMs = 0
+                    });
+                    room.Members.Add(new Member
+                    {
+                        Client = target,
+                        ClientId = target.Id,
+                        UserId = user.id,
+                        Username = user.username,
+                        ClientName = targetName,
+                        AcousticOffsetMs = null,
+                        SyncDelayMs = 0
+                    });
+                    rooms[roomId] = room;
+                    clientRooms[client.Id] = roomId;
+                    clientRooms[target.Id] = roomId;
+                }
+
+                snapshot = BuildSnapshotLocked(room);
+                broadcast = new PendingBroadcast(
+                    SnapshotTargetsLocked(room),
+                    "lt-room-updated",
+                    new { room = snapshot, serverTime = now });
+            }
+
+            Dispatch(broadcast);
+            return new { resp = "ok", queryId, room = snapshot, serverTime = now };
+        }
+
+        public object HandleRemoveClient(MessageService.Client client, JsonElement json, int queryId)
+        {
+            var targetClientId = Text(json, "targetClientId")?.Trim();
+            if (string.IsNullOrEmpty(targetClientId) || string.Equals(targetClientId, client.Id, StringComparison.Ordinal))
+                return Fail(queryId, "bad_arg");
+
+            var now = UtcNowMs;
+            PendingBroadcast? remainingBroadcast;
+            PendingBroadcast? removedBroadcast;
+            LtRoomSnapshot snapshot;
+            lock (gate)
+            {
+                if (!TryGetClientRoomLocked(client.Id, out var room))
+                    return Fail(queryId, "not_in_room");
+
+                var member = room.Members.Find(m => string.Equals(m.ClientId, targetClientId, StringComparison.Ordinal));
+                if (member == null)
+                    return Fail(queryId, "not_in_room");
+
+                if (member.UserId != client.User.id)
+                    return Fail(queryId, "not_allowed");
+
+                var removedTarget = new BroadcastTarget(member.Client, member.UserId);
+                remainingBroadcast = RemoveClientLocked(targetClientId, startGraceOnHostDisconnect: false);
+                snapshot = BuildSnapshotLocked(room);
+                removedBroadcast = new PendingBroadcast(
+                    new[] { removedTarget },
+                    "lt-room-updated",
+                    new { room = snapshot, serverTime = now });
+            }
+
+            Dispatch(remainingBroadcast);
+            Dispatch(removedBroadcast);
+            return new { resp = "ok", queryId, room = snapshot, serverTime = now };
         }
 
         private object HandleGet(MessageService.Client client, int queryId)
@@ -735,6 +913,32 @@ namespace MCloudServer
                 positionSec = Math.Max(0, Number(container, "positionSec", 0)),
                 playbackRate = Math.Clamp(Number(container, "playbackRate", 1), 0.25, 4),
                 anchorServerTime = anchorServerTime,
+                updatedByClientId = updatedByClientId
+            };
+        }
+
+        private static LtPlaybackState FromClientPlayingState(
+            MessageService.ClientPlayingState playing,
+            long revision,
+            long fallbackServerTime,
+            string updatedByClientId)
+        {
+            if (playing == null || playing.trackid <= 0) return null;
+            return new LtPlaybackState
+            {
+                revision = revision,
+                listid = playing.listid,
+                position = playing.position,
+                trackid = playing.trackid,
+                profile = playing.profile ?? "",
+                trackName = playing.trackName ?? "",
+                trackArtist = playing.trackArtist ?? "",
+                thumburl = playing.thumburl ?? "",
+                length = Math.Max(0, playing.length),
+                paused = playing.paused,
+                positionSec = Math.Max(0, playing.positionSec),
+                playbackRate = playing.playbackRate > 0 ? Math.Clamp(playing.playbackRate, 0.25, 4) : 1,
+                anchorServerTime = playing.anchorServerTime > 0 ? playing.anchorServerTime : fallbackServerTime,
                 updatedByClientId = updatedByClientId
             };
         }
